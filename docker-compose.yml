@@ -10,6 +10,7 @@ services:
       NEW_URL: http://new-replica:8002
       POLL_INTERVAL: "1.0"        # 健康探测周期（秒），也是自动回滚的最大感知时延
       UPSTREAM_TIMEOUT: "120"     # 网关调上游的超时兜底；客户端自身超时不在此列
+      STREAM_QUEUE_MAX: "8"       # 每条流最多缓存几块（有界，慢客户端回压上游）
     depends_on:
       - old-replica
       - new-replica

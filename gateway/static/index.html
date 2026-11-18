@@ -45,6 +45,20 @@
   #toast div { background:#0b1220; border:1px solid #475569; padding:10px 14px; border-radius:8px; font-size:13px; max-width:360px; }
   #toast div.err { border-color:var(--bad); color:#fca5a5; }
   #toast div.ok { border-color:var(--ok); color:#86efac; }
+  .streams { display:flex; flex-direction:column; gap:10px; }
+  .stream { border:1px solid #334155; border-radius:8px; padding:8px 10px; background:#0b1220; }
+  .stream header { border:0; padding:0; display:flex; gap:10px; align-items:center; flex-wrap:wrap; font-size:12.5px; }
+  .stream header .rid { font-family:ui-monospace,monospace; color:var(--dim); }
+  .stream .st { font-size:11px; padding:2px 8px; border-radius:999px; background:#334155; }
+  .stream .st.running { background:#b45309; } .stream .st.done { background:#166534; }
+  .stream .st.failed { background:#7f1d1d; } .stream .st.gone { background:#6d28d9; }
+  .stream .segs { max-height:160px; overflow:auto; margin-top:6px; font-family:ui-monospace,monospace; font-size:12px; }
+  .stream .segs div { display:flex; gap:10px; padding:1px 0; border-bottom:1px dashed #1e293b; }
+  .stream .segs .seq { color:#93c5fd; min-width:52px; }
+  .stream .segs .tm { color:var(--dim); min-width:96px; }
+  .stream .segs .rp { color:#c4b5fd; }
+  .stream .segs .dl { color:#4ade80; }
+  .stream .lost { color:#f87171; font-size:12px; margin-top:4px; }
 </style>
 </head>
 <body>
@@ -83,10 +97,27 @@
     <div class="kv"><span>旧副本 old</span><b id="c-old">…</b></div>
     <div class="kv"><span>新副本 new</span><b id="c-new">…</b></div>
     <div class="kv"><span>校验 admitted = completed+failed+in_flight</span><b id="invariant">…</b></div>
+    <div class="kv"><span>其中流式：收到完成标记 / 半份流失败</span><b id="c-streams">…</b></div>
+  </div>
+
+  <div class="card span2">
+    <h2>① 流式诊断（GET /api/stream）</h2>
+    <div class="row">
+      <label>段数 <input id="st-segments" type="number" value="10" min="1" max="1000"></label>
+      <label>段间隔ms <input id="st-interval" type="number" value="300" min="0" max="60000"></label>
+      <label>断流于第 <input id="st-failat" type="number" value="0" min="0" max="1000" placeholder="0=不断"></label>
+      <button class="primary" onclick="startStream()">启动流</button>
+      <button class="warn" onclick="startStream(true)">启动后 1s 断开浏览器</button>
+      <span style="font-size:12px; color:var(--dim)">断流段填 0 表示完整流；填 N 表示第 N 段后上游断流（没有完成标记）。</span>
+    </div>
+    <div class="row" style="margin-top:6px; font-size:12px; color:var(--dim)">
+      每行显示段号、到达时间、副本去向。流进行中可继续点“启动流”或“切换”，新流走新副本，旧流仍由原副本输出。
+    </div>
+    <div id="streams" class="streams" style="margin-top:10px"></div>
   </div>
 
   <div class="card">
-    <h2>① 发送测试请求</h2>
+    <h2>② 发送测试请求</h2>
     <div class="row">
       <label>延迟ms <input id="delay" type="number" value="200"></label>
       <button onclick="sendOne()">发 1 个</button>
@@ -99,7 +130,7 @@
   </div>
 
   <div class="card">
-    <h2>② 切换操作</h2>
+    <h2>③ 切换操作</h2>
     <div class="row">
       <button class="primary" onclick="act('/ops/switch')">切换到新副本</button>
       <button class="primary" onclick="act('/ops/declare-complete')">宣告完成</button>
@@ -109,7 +140,7 @@
   </div>
 
   <div class="card span2">
-    <h2>③ 副本控制（模拟慢响应 / 健康变化）</h2>
+    <h2>④ 副本控制（模拟慢响应 / 健康变化）</h2>
     <div class="row">
       <span class="pill">old</span>
       <button onclick="toggleHealth('old')">切换 old 健康</button>
@@ -182,8 +213,123 @@ function sendSlowAbort() {
   setTimeout(refresh, 50);
 }
 
-async function toggleHealth(name) {
-  const cur = lastHealth[name] !== false;   // 未知时按健康处理
+/* ---------------- 流式诊断 ---------------- */
+const streams = [];      // {id, label, replica, status, segs, done, error, ctrl, timer}
+let streamSeq = 0;
+
+function streamCard(s) {
+  let el = document.getElementById('stream-' + s.id);
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'stream';
+    el.id = 'stream-' + s.id;
+    $('streams').prepend(el);
+  }
+  const stCls = {running:'running', done:'done', failed:'failed', gone:'gone'}[s.status] || '';
+  const stTxt = {running:'进行中', done:'已收到完成标记', failed:'失败·半份流',
+                 gone:'浏览器已断开（上游继续）'}[s.status] || s.status;
+  const shown = s.segs.slice(-200);          // 只渲染最近 200 行，避免 1000 段时 DOM 过大
+  const segs = shown.map(x => x.done
+      ? `<div><span class="seq">完成</span><span class="tm">${x.time}</span><span class="rp">${x.replica}</span><span class="dl">✓ 完成标记（共 ${x.segments} 段）</span></div>`
+      : `<div><span class="seq">#${x.seq}</span><span class="tm">${x.time}</span><span class="rp">${x.replica}</span></div>`
+    ).join('');
+  const plane = s.replica ? `去向 <b>${s.replica.toUpperCase()}</b>` : '等待首段…';
+  el.innerHTML = `<header>
+      <span class="rid">流 #${s.id}</span>
+      <span class="st ${stCls}">${stTxt}</span>
+      <span>${plane} · 已收 ${s.segs.filter(x => !x.done).length} 段</span>
+      ${s.status === 'running' ? '<button onclick="abortStream(' + s.id + ')">断开浏览器</button>' : ''}
+    </header>
+    <div class="segs">${s.segs.length > shown.length ? '<div style="color:var(--dim)">（仅显示最近 200 段）</div>' : ''}${segs || '<div style="color:var(--dim)">（尚无数据）</div>'}</div>
+    ${s.error ? `<div class="lost">⚠️ ${s.error}</div>` : ''}`;
+}
+
+function newStream(autoAbort, opts) {
+  const id = ++streamSeq;
+  const s = {id, replica: null, status: 'running', segs: [], error: null, ctrl: new AbortController(), timer: null};
+  streams.unshift(s);
+  streamCard(s);
+  if (autoAbort) s.timer = setTimeout(() => abortStream(id), 1000);
+  runStream(s, opts);
+  return s;
+}
+
+async function runStream(s, opts) {
+  try {
+    const r = await fetch('/api/stream?' + opts, {signal: s.ctrl.signal, cache: 'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    let buf = '';
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line) continue;
+        let obj; try { obj = JSON.parse(line); } catch { continue; }
+        const now = new Date().toLocaleTimeString('zh-CN', {hour12:false}) + '.' +
+                    String(new Date().getMilliseconds()).padStart(3, '0');
+        if (obj.done) {
+          s.replica = s.replica || obj.replica;
+          s.segs.push({done:true, time:now, replica:obj.replica, segments:obj.segments});
+          s.status = 'done';
+          streamCard(s);
+          continue;
+        }
+        if (typeof obj.seq === 'number') {
+          if (!s.replica) { s.replica = obj.replica; }
+          s.segs.push({seq: obj.seq, time: now, replica: obj.replica});
+          streamCard(s);
+        }
+      }
+    }
+    // 连接结束：没有完成标记 = 半份流 = 失败（不能因为“连接正常结束”就当作成功）
+    if (s.status === 'running') {
+      s.status = 'failed';
+      s.error = `上游结束但没有完成标记（收到 ${s.segs.length} 段），按半份流记失败`;
+      streamCard(s);
+    }
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      s.status = 'gone';
+      s.error = '浏览器已断开；该流的在途计数要等上游读到结束/失败才释放';
+    } else {
+      s.status = 'failed';
+      s.error = String(e.message || e);
+    }
+    streamCard(s);
+  } finally {
+    if (s.timer) clearTimeout(s.timer);
+  }
+}
+
+function startStream(autoAbort) {
+  const n = Math.max(1, Math.min(1000, parseInt($('st-segments').value || '10', 10)));
+  const iv = Math.max(0, Math.min(60000, parseInt($('st-interval').value || '300', 10)));
+  const fa = parseInt($('st-failat').value || '0', 10);
+  let q = `segments=${n}&interval_ms=${iv}`;
+  if (fa > 0) q += `&fail_at=${fa}`;
+  const s = newStream(autoAbort, q);
+  toast(`流 #${s.id} 已启动（${n} 段，间隔 ${iv}ms${fa > 0 ? '，第 ' + fa + ' 段后断流' : ''}）`);
+  refresh();
+}
+
+function abortStream(id) {
+  const s = streams.find(x => x.id === id);
+  if (!s || s.status !== 'running') return;
+  s.ctrl.abort();
+  s.status = 'gone';
+  s.error = '浏览器已断开；该流的在途计数要等上游读到结束/失败才释放';
+  if (s.timer) clearTimeout(s.timer);
+  streamCard(s);
+  toast(`流 #${s.id} 浏览器已断开，上游继续`, 'err');
+  refresh();
+}
+
+async function toggleHealth(name) {  const cur = lastHealth[name] !== false;   // 未知时按健康处理
   await act(`/ops/replica/${name}/health?healthy=${!cur}`);
 }
 async function setDelay(name) {
@@ -217,6 +363,7 @@ async function refresh() {
 
   $('c-old').textContent = `${s.admitted.old} / ${s.completed.old} / ${s.failed.old}`;
   $('c-new').textContent = `${s.admitted.new} / ${s.completed.new} / ${s.failed.new}`;
+  $('c-streams').textContent = `old ${s.streams.done.old}/${s.streams.failed.old} · new ${s.streams.done.new}/${s.streams.failed.new}`;
   let invOk = true;
   for (const n of ['old','new'])
     if (s.admitted[n] !== s.completed[n] + s.failed[n] + s.in_flight[n]) invOk = false;
@@ -235,11 +382,13 @@ async function refresh() {
     safe.innerHTML = '⛔ 旧副本不可停机<small>' + (why.join('；') || '…') + '</small>';
   }
 
-  $('events').innerHTML = s.events.map(e => `<div><time>${e.ts}</time>${e.msg}</div>`).join('');
-  $('reqs').innerHTML = s.requests.map(r => {
+  $('events').innerHTML = s.events.map(e => `<div><time>${e.ts}</time>${e.msg}</div>`).join('');  $('reqs').innerHTML = s.requests.map(r => {
     let st;
-    if (r.status === 'in-flight') st = '<span class="pill inflight">在途</span>';
-    else if (r.status === 'done') st = '<span class="pill done">完成</span>';
+    if (r.status === 'in-flight') st = '<span class="pill inflight">在途' +
+      (r.kind === 'stream' && r.segments_out ? ` ${r.segments_out} 段` : '') + '</span>';
+    else if (r.status === 'done') st = '<span class="pill done">完成' +
+      (r.kind === 'stream' ? ` ${r.segments_out ?? ''} 段` : '') + '</span>';
+    else if (r.status === 'stream-incomplete') st = '<span class="pill err">半份流·失败</span>';
     else st = `<span class="pill err">${r.status}</span>`;
     if (r.client_gone) st += ' <span class="pill gone">客户端已走</span>';
     return `<tr><td>${r.id}</td><td>${r.ts}</td><td>${r.replica}</td><td>${st}</td><td>${r.http_status ?? ''}</td><td>${r.latency_ms ?? ''}</td></tr>`;

@@ -5,6 +5,7 @@
 退出码 0 = 全部通过。
 """
 import asyncio
+import json
 import os
 import random
 import subprocess
@@ -333,8 +334,162 @@ async def s10_handler_cancelled_midflight(c):
     await gw.client.aclose()
 
 
-SCENARIOS = [
-    ("S1 初始路由到旧副本", s1_basic_routing),
+async def read_stream(c, url, *, stop_after=None, on_first=None):
+    """读一条 NDJSON 流，返回 (行列表, 首段到达耗时, 总耗时)。stop_after=None 表示读到底。"""
+    lines, first_at = [], None
+    t0 = time.monotonic()
+    async with c.stream("GET", url) as r:
+        assert r.status_code == 200, f"流应返回 200: {r.status_code}"
+        if on_first:
+            await on_first()
+        async for raw in r.aiter_lines():
+            if not raw.strip():
+                continue
+            if first_at is None:
+                first_at = time.monotonic() - t0
+            lines.append(json.loads(raw))
+            if stop_after is not None and len(lines) >= stop_after:
+                break
+    return lines, first_at, time.monotonic() - t0
+
+
+async def s11_stream_end_to_end(c):
+    """S11 流式接口：NDJSON 带序号、末尾完成标记；首段不必等整条流结束。"""
+    await reset_all(c)
+    lines, first_at, total = await read_stream(c, GW + "/api/stream?segments=8&interval_ms=200")
+    segs = [x for x in lines if "seq" in x]
+    assert [x["seq"] for x in segs] == list(range(1, 9)), f"段号应为 1..8: {segs}"
+    assert all(x["replica"] == "old" for x in segs), "初始流应来自旧副本"
+    assert lines[-1].get("done") is True and lines[-1]["segments"] == 8, f"末尾应有完成标记: {lines[-1]}"
+    assert first_at is not None and first_at < 1.0, f"首段应立即到达（实际 {first_at:.2f}s）"
+    assert total >= 8 * 0.2 * 0.7, "后续段应按间隔陆续到达，而不是一次性返回"
+    s = await status(c)
+    assert s["streams"]["done"]["old"] >= 1, "收到完成标记应计为流完成"
+    rec = s["requests"][0]
+    assert rec["kind"] == "stream" and rec["segments_out"] == 8 and rec["status"] == "done", rec
+
+    # 参数越界自动夹紧：段数 0 -> 1，完成标记仍带 segments=1
+    lines, _, _ = await read_stream(c, GW + "/api/stream?segments=0&interval_ms=0")
+    assert len([x for x in lines if "seq" in x]) == 1 and lines[-1].get("done") is True, lines
+
+
+async def s12_stream_half_is_failure(c):
+    """S12 上游中途断流：浏览器拿到前半份，网关必须记失败，且不显示旧副本可停机。"""
+    await reset_all(c)
+    base = await status(c)
+
+    # 旧副本上一条会断流的流：断流前先切换并宣告完成，检验“半份流不能算完成、
+    # 也不能提前显示可停机”
+    async def switch_while_streaming():
+        await asyncio.sleep(0.3)
+        s = await status(c)
+        assert s["in_flight"]["old"] == 1, "旧流应在旧副本在途"
+        assert (await c.post(GW + "/ops/switch")).status_code == 200
+        assert (await c.post(GW + "/ops/declare-complete")).status_code == 200
+        s = await status(c)
+        assert s["in_flight"]["old"] == 1, "旧流仍在旧副本在途"
+        assert s["safe_to_stop_old"] is False, "旧流未结束前不得显示可停机"
+
+    task = asyncio.create_task(switch_while_streaming())
+    lines, _, _ = await read_stream(c, GW + "/api/stream?segments=20&interval_ms=100&fail_at=8")
+    await task
+    segs = [x for x in lines if "seq" in x]
+    assert [x["seq"] for x in segs] == list(range(1, 9)), f"断流前应只收到 8 段: {segs}"
+    assert not any(x.get("done") for x in lines), "断流的流不得有完成标记"
+    await asyncio.sleep(0.4)
+    s = await status(c)
+    assert s["in_flight"]["old"] == 0, "上游流结束后应释放在途"
+    assert s["streams"]["failed"]["old"] == base["streams"]["failed"]["old"] + 1, "半份流必须记失败"
+    assert s["completed"]["old"] == base["completed"]["old"], "半份流不得计入完成"
+    rec = [r for r in s["requests"] if r["kind"] == "stream"][0]
+    assert rec["status"] == "stream-incomplete" and rec["segments_out"] == 8, rec
+    assert s["safe_to_stop_old"] is True, "旧流已结束（记失败）后才可停机"
+    # 半份流没有让网关误判完成，也没有让副本侧留下未结束的流
+    rold = (await c.get(OLD + "/state")).json()["streams"]
+    assert rold["in_flight"] == 0, f"副本侧不应留下未结束的流: {rold}"
+
+
+async def s13_stream_switch_midstream(c):
+    """S13 流进行中切换：新流进新副本，旧流仍由旧副本输出完；旧流未结束前不可停机。"""
+    await reset_all(c)
+    first_lines = []
+
+    async def switch_and_start_second():
+        await asyncio.sleep(0.4)                       # 等旧副本的流开始输出
+        r = await c.post(GW + "/ops/switch")
+        assert r.status_code == 200, f"流进行中应允许切换: {r.text}"
+        assert (await c.post(GW + "/ops/declare-complete")).status_code == 200
+        s = await status(c)
+        assert s["in_flight"]["old"] == 1, "旧流仍在旧副本在途"
+        assert s["safe_to_stop_old"] is False, "旧流未结束，不得显示可停机"
+        second, _, _ = await read_stream(c, GW + "/api/stream?segments=3&interval_ms=50")
+        first_lines.append(second)
+
+    task = asyncio.create_task(switch_and_start_second())
+    old_stream, _, _ = await read_stream(c, GW + "/api/stream?segments=10&interval_ms=250")
+    await task
+    old_segs = [x for x in old_stream if "seq" in x]
+    new_segs = [x for x in first_lines[0] if "seq" in x]
+    assert len(old_segs) == 10 and {x["replica"] for x in old_segs} == {"old"}, \
+        "切换前开始的流必须整条由旧副本输出"
+    assert old_stream[-1].get("done") is True and "old" == old_stream[-1]["replica"]
+    assert {x["replica"] for x in new_segs} == {"new"}, "切换后新开的流应走新副本"
+    await asyncio.sleep(0.3)
+    s = await status(c)
+    assert s["in_flight"]["old"] == 0 and s["safe_to_stop_old"] is True, "旧流结束后才可停机"
+
+
+async def s14_stream_client_disconnect(c):
+    """S14 浏览器断开：停止向它发送，但上游流仍读到结束才释放在途；慢客户端不缓存整份流。"""
+    await reset_all(c)
+    base = await status(c)
+    rbase = (await c.get(OLD + "/state")).json()["streams"]
+
+    async def stall_after_first_segment():
+        pass
+
+    lines, _, _ = await read_stream(c, GW + "/api/stream?segments=25&interval_ms=100",
+                                    stop_after=2)
+    assert len(lines) == 2, "只读了 2 段就断开"
+    await asyncio.sleep(1.2)                            # 让网关感知断连、上游继续跑
+    s = await status(c)
+    assert s["in_flight"]["old"] == 1, "断开后上游仍在执行，在途不得清零"
+    assert s["requests"][0]["client_gone"] is True, "应标记客户端已走"
+    active = [a for a in s["active_streams"] if a["id"] == s["requests"][0]["id"]]
+    assert active, "上游流应仍在网关侧运行（只是不再有消费者）"
+    assert active[0]["attached"] is False, "断开后不应再挂着消费者"
+    assert active[0]["buffered"] <= 8, f"网关缓冲必须有界: {active[0]}"
+    assert s["safe_to_stop_old"] is False
+
+    await asyncio.sleep(2.6)                            # 上游 25×100ms ≈2.5s 跑完
+    s = await status(c)
+    assert s["in_flight"]["old"] == 0, "上游流真正结束后才释放在途"
+    assert s["completed"]["old"] == base["completed"]["old"] + 1, "上游完整跑完应计完成"
+    rold = (await c.get(OLD + "/state")).json()["streams"]
+    assert rold["completed"] == rbase["completed"] + 1, "副本侧该流应真正跑完"
+    assert rold["in_flight"] == 0
+
+    # 慢客户端：长时间不读 -> 网关不得把整份流攒进内存（有界缓冲）
+    max_buffered = 0
+    async with c.stream("GET", GW + "/api/stream?segments=200&interval_ms=20") as r:
+        it = r.aiter_raw()
+        await it.__anext__()
+        for _ in range(12):
+            await asyncio.sleep(0.12)
+            s = await status(c)
+            for a in s["active_streams"]:
+                max_buffered = max(max_buffered, a["buffered"])
+            assert s["in_flight"]["old"] == 1
+        async for _ in it:
+            pass
+    assert max_buffered <= 8, f"慢客户端时网关缓冲必须有界（实际最多 {max_buffered} 块）"
+    await asyncio.sleep(0.3)
+    s = await status(c)
+    assert s["in_flight"]["old"] == 0 and s["streams"]["failed"]["old"] == base["streams"]["failed"]["old"], \
+        "慢客户端最终仍应完整读完并计成功"
+
+
+SCENARIOS = [    ("S1 初始路由到旧副本", s1_basic_routing),
     ("S2 新副本未就绪拒绝切换、旧副本继续接单", s2_switch_refused_when_new_down),
     ("S3 就绪后切换、新请求只进新副本", s3_switch_when_ready),
     ("S4 旧副本在途真正清零前不显示可停机", s4_drain_then_safe_to_stop),
@@ -344,6 +499,10 @@ SCENARIOS = [
     ("S8 并发×健康抖动×切换交错下不重计不漏计", s8_concurrent_interleaving),
     ("S9 宣告完成门槛与幂等", s9_declare_gating),
     ("S10 处理器被取消时上游仍真正结束才扣减", s10_handler_cancelled_midflight),
+    ("S11 流式接口：逐段到达 + 完成标记", s11_stream_end_to_end),
+    ("S12 上游断流：半份流记失败", s12_stream_half_is_failure),
+    ("S13 流进行中切换：新流新副本、旧流不中断", s13_stream_switch_midstream),
+    ("S14 浏览器断开/慢客户端：不缓存、不提前释放", s14_stream_client_disconnect),
 ]
 
 
